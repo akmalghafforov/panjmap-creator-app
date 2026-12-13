@@ -1,0 +1,17 @@
+name: Runner check
+
+on:
+  workflow_dispatch:
+
+jobs:
+  check:
+    runs-on: [self-hosted, android]
+    steps:
+      - name: Java
+        run: java -version
+      - name: ANDROID_HOME
+        run: echo "$ANDROID_HOME"
+      - name: adb
+        run: adb version
+      - name: Flutter
+        run: flutter --version
