@@ -1,0 +1,127 @@
+name: Android
+
+on:
+  push:
+  pull_request:
+
+# The runner has a single ci_device emulator, so runs must not overlap.
+concurrency:
+  group: android-emulator
+  cancel-in-progress: false
+
+env:
+  APP_ID: tj.panjmap.panjmap_capture
+  API_BASE_URL: https://panjmap.fannjourney.com/api/v1
+  AVD_NAME: ci_device
+  EMU_PORT: "5560"
+  EMU_SERIAL: emulator-5560
+
+jobs:
+  build:
+    runs-on: [self-hosted, android]
+    timeout-minutes: 45
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Flutter pub get
+        run: flutter pub get
+
+      - name: Build debug APK (Gradle assembleDebug)
+        run: flutter build apk --debug --dart-define=API_BASE_URL="$API_BASE_URL"
+
+      - name: Unit tests
+        run: flutter test
+
+      # Kept on this machine too: the account's artifact storage quota is small and can run out.
+      - name: Keep APK locally
+        run: |
+          dir="$HOME/ci-artifacts/${GITHUB_REPOSITORY#*/}/${GITHUB_RUN_NUMBER}"
+          mkdir -p "$dir"
+          cp build/app/outputs/flutter-apk/app-debug.apk "$dir/"
+          # Keep the last 20 runs.
+          ls -1dt "$HOME/ci-artifacts/${GITHUB_REPOSITORY#*/}"/*/ | tail -n +21 | xargs -r rm -rf
+          echo "Saved to $dir"
+
+      - name: Upload APK
+        continue-on-error: true
+        uses: actions/upload-artifact@v7
+        with:
+          name: app-debug-apk
+          path: build/app/outputs/flutter-apk/app-debug.apk
+          retention-days: 3
+
+      - name: Start emulator
+        run: |
+          nohup emulator -avd "$AVD_NAME" -port "$EMU_PORT" \
+            -no-window -no-audio -no-snapshot -no-boot-anim \
+            -gpu swiftshader_indirect \
+            > "$RUNNER_TEMP/emulator.log" 2>&1 < /dev/null &
+          echo $! > "$RUNNER_TEMP/emulator.pid"
+
+      - name: Wait for boot
+        run: |
+          timeout 120 adb -s "$EMU_SERIAL" wait-for-device
+          deadline=$((SECONDS + 300))
+          until [ "$(adb -s "$EMU_SERIAL" shell getprop sys.boot_completed 2>/dev/null | tr -d '\r')" = "1" ]; do
+            if [ $SECONDS -ge $deadline ]; then
+              echo "Emulator did not boot in time"; tail -50 "$RUNNER_TEMP/emulator.log"; exit 1
+            fi
+            sleep 3
+          done
+          adb -s "$EMU_SERIAL" shell settings put global window_animation_scale 0
+          adb -s "$EMU_SERIAL" shell settings put global transition_animation_scale 0
+          adb -s "$EMU_SERIAL" shell settings put global animator_duration_scale 0
+          # Messages tends to show an ANR dialog on a cold boot; it is not needed here.
+          adb -s "$EMU_SERIAL" shell pm disable-user --user 0 com.google.android.apps.messaging || true
+          sleep 10
+          adb -s "$EMU_SERIAL" shell am broadcast -a android.intent.action.CLOSE_SYSTEM_DIALOGS || true
+
+      - name: Install and launch app
+        run: |
+          adb -s "$EMU_SERIAL" install -r build/app/outputs/flutter-apk/app-debug.apk
+          adb -s "$EMU_SERIAL" shell monkey -p "$APP_ID" -c android.intent.category.LAUNCHER 1
+
+      - name: Take screenshots
+        run: |
+          mkdir -p screenshots
+          sleep 8
+          adb -s "$EMU_SERIAL" exec-out screencap -p > screenshots/01-launch.png
+          sleep 7
+          adb -s "$EMU_SERIAL" exec-out screencap -p > screenshots/02-after-15s.png
+          for f in screenshots/*.png; do
+            size=$(stat -c%s "$f")
+            echo "$f: $size bytes"
+            [ "$size" -gt 10000 ] || { echo "Screenshot $f looks empty"; exit 1; }
+          done
+          adb -s "$EMU_SERIAL" shell pidof "$APP_ID" || { echo "App is not running"; exit 1; }
+
+      - name: Keep screenshots locally
+        if: always()
+        run: |
+          dir="$HOME/ci-artifacts/${GITHUB_REPOSITORY#*/}/${GITHUB_RUN_NUMBER}"
+          mkdir -p "$dir"
+          cp -r screenshots "$dir/" 2>/dev/null || true
+          cp "$RUNNER_TEMP/emulator.log" "$dir/" 2>/dev/null || true
+
+      - name: Upload screenshots
+        if: always()
+        continue-on-error: true
+        uses: actions/upload-artifact@v7
+        with:
+          name: screenshots
+          path: |
+            screenshots/
+            ${{ runner.temp }}/emulator.log
+          if-no-files-found: ignore
+          retention-days: 3
+
+      - name: Stop emulator
+        if: always()
+        run: |
+          adb -s "$EMU_SERIAL" emu kill || true
+          if [ -f "$RUNNER_TEMP/emulator.pid" ]; then
+            pid=$(cat "$RUNNER_TEMP/emulator.pid")
+            for _ in $(seq 1 30); do kill -0 "$pid" 2>/dev/null || break; sleep 1; done
+            kill "$pid" 2>/dev/null || true
+          fi
